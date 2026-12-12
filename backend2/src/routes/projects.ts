@@ -1,6 +1,8 @@
 import { Router, Response } from 'express';
+import { type PoolClient } from 'pg';
 import { getDb } from '../database/db';
 import { authenticate, AuthRequest } from '../middleware/auth';
+import { getLocalDateOnly, isDateOnly } from '../utils/dateOnly';
 
 const router = Router();
 router.use(authenticate);
@@ -8,7 +10,7 @@ router.use(authenticate);
 function computeProjectStatus(project: any) {
   if (project.cancelled) return 'cancelled';
   if (parseInt(project.totaltasks) > 0 && parseInt(project.totaltasks) === parseInt(project.completedtasks)) return 'completed';
-  if (new Date(project.duedate) < new Date(new Date().toDateString())) return 'overdue';
+  if (project.dueDateOnly < getLocalDateOnly()) return 'overdue';
   return 'active';
 }
 
@@ -20,7 +22,7 @@ router.get('/', async (req: AuthRequest, res: Response) => {
 
   try {
     const query = `
-      SELECT p.*,
+      SELECT p.*, TO_CHAR(p.dueDate, 'YYYY-MM-DD') AS "dueDateOnly",
         (SELECT COUNT(*) FROM tasks WHERE projectId = p.id) as totaltasks,
         (SELECT COUNT(*) FROM tasks WHERE projectId = p.id AND status = 'completed') as completedtasks
       FROM projects p
@@ -37,7 +39,7 @@ router.get('/', async (req: AuthRequest, res: Response) => {
         id: p.id,
         name: p.name,
         description: p.description,
-        dueDate: p.duedate,
+        dueDate: p.dueDateOnly,
         cancelled: Boolean(p.cancelled),
         techStack: typeof p.techstack === 'string' ? JSON.parse(p.techstack) : p.techstack,
         derivedStatus
@@ -49,9 +51,9 @@ router.get('/', async (req: AuthRequest, res: Response) => {
     }
 
     processed.sort((a, b) => {
-      const dateA = new Date(a.dueDate).getTime();
-      const dateB = new Date(b.dueDate).getTime();
-      return sortOrder === 'asc' ? dateA - dateB : dateB - dateA;
+      return sortOrder === 'asc'
+        ? a.dueDate.localeCompare(b.dueDate)
+        : b.dueDate.localeCompare(a.dueDate);
     });
 
     res.json(processed);
@@ -67,7 +69,7 @@ router.get('/:id', async (req: AuthRequest, res: Response) => {
 
   try {
     const query = `
-      SELECT p.*,
+      SELECT p.*, TO_CHAR(p.dueDate, 'YYYY-MM-DD') AS "dueDateOnly",
         (SELECT COUNT(*) FROM tasks WHERE projectId = p.id) as totaltasks,
         (SELECT COUNT(*) FROM tasks WHERE projectId = p.id AND status = 'completed') as completedtasks
       FROM projects p
@@ -85,7 +87,7 @@ router.get('/:id', async (req: AuthRequest, res: Response) => {
       id: p.id,
       name: p.name,
       description: p.description,
-      dueDate: p.duedate,
+      dueDate: p.dueDateOnly,
       cancelled: Boolean(p.cancelled),
       techStack: typeof p.techstack === 'string' ? JSON.parse(p.techstack) : p.techstack,
       derivedStatus: computeProjectStatus(p)
@@ -103,6 +105,10 @@ router.post('/', async (req: AuthRequest, res: Response) => {
 
   if (!name || !description || !dueDate) {
     return res.status(400).json({ error: 'Missing required fields' });
+  }
+
+  if (!isDateOnly(dueDate)) {
+    return res.status(400).json({ error: 'Due date must be a valid calendar date.' });
   }
 
   if (techStack && !Array.isArray(techStack)) {
@@ -135,13 +141,46 @@ router.put('/:id', async (req: AuthRequest, res: Response) => {
   const projectId = req.params.id;
   const { name, description, dueDate, cancelled, techStack } = req.body;
 
+  if (dueDate !== undefined && dueDate !== null && !isDateOnly(dueDate)) {
+    return res.status(400).json({ error: 'Due date must be a valid calendar date.' });
+  }
+
+  let client: PoolClient | undefined;
+  let transactionStarted = false;
+
   try {
-    const existingRes = await pool.query('SELECT id FROM projects WHERE id = $1 AND userId = $2', [projectId, userId]);
+    client = await pool.connect();
+    await client.query('BEGIN');
+    transactionStarted = true;
+    const existingRes = await client.query(
+      'SELECT id FROM projects WHERE id = $1 AND userId = $2 FOR UPDATE',
+      [projectId, userId]
+    );
     if (existingRes.rows.length === 0) {
+      await client.query('COMMIT');
       return res.status(404).json({ error: 'Project not found' });
     }
 
-    await pool.query(
+    if (dueDate !== undefined && dueDate !== null) {
+      const conflictsRes = await client.query(
+        `SELECT name, TO_CHAR(dueDate, 'YYYY-MM-DD') AS "dueDateOnly"
+         FROM tasks WHERE projectId = $1 AND userId = $2 AND dueDate > $3::date
+         ORDER BY dueDate, name`,
+        [projectId, userId, dueDate]
+      );
+
+      if (conflictsRes.rows.length > 0) {
+        const conflicts = conflictsRes.rows
+          .map((task) => `"${task.name}" (${task.dueDateOnly})`)
+          .join(', ');
+        await client.query('COMMIT');
+        return res.status(400).json({
+          error: `Project due date cannot be earlier than these task due dates: ${conflicts}.`
+        });
+      }
+    }
+
+    await client.query(
       'UPDATE projects SET name = COALESCE($1, name), description = COALESCE($2, description), dueDate = COALESCE($3, dueDate), cancelled = COALESCE($4, cancelled), techStack = COALESCE($5, techStack) WHERE id = $6 AND userId = $7',
       [
         name,
@@ -154,10 +193,20 @@ router.put('/:id', async (req: AuthRequest, res: Response) => {
       ]
     );
 
+    await client.query('COMMIT');
     res.json({ message: 'Project updated' });
   } catch (error) {
+    if (transactionStarted && client) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        console.error(rollbackError);
+      }
+    }
     console.error(error);
     res.status(500).json({ error: 'Internal server error' });
+  } finally {
+    client?.release();
   }
 });
 
